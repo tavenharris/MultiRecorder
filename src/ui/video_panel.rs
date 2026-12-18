@@ -118,7 +118,10 @@ impl MultiRecordingApp {
             // 1. Input Format Badge
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("input")
+                    RichText::new(match self.preview_rates[stream_idx].fps {
+                        Some(rate) if rate > 0.0 => format!("input    preview {rate:.0} fps"),
+                        _ => "input".to_owned(),
+                    })
                         .size(10.0)
                         .color(Color32::from_rgb(156, 163, 175)),
                 );

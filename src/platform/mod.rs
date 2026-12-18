@@ -9,8 +9,13 @@ pub trait CapturePlatform: Send + Sync {
     /// Query the primary display resolution (e.g. "1920x1080", "2560x1440")
     fn primary_display_resolution(&self) -> Option<String>;
 
-    /// Build FFmpeg CLI arguments for standalone preview streaming (320x180 RGBA pipe)
+    /// Build FFmpeg CLI arguments for standalone preview streaming
     fn build_preview_input_args(&self, video_device: &str) -> Vec<String>;
+
+    // Prefer the fastest supported mode. The original arguments serve as a fallback.
+    fn preferred_preview_args(&self, device: &str) -> Vec<String> {
+        self.build_preview_input_args(device)
+    }
 
     /// Build FFmpeg CLI arguments for recording input streams (video + primary audio, plus extra audio tracks)
     fn build_recording_input_args(

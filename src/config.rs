@@ -12,6 +12,7 @@ pub struct Config {
     /// Directory where saved flashback recordings are exported
     pub output_dir: PathBuf,
     /// Directory where the temporary rolling ring-buffer segments are stored
+    #[serde(default = "default_buffer_dir", skip_serializing_if = "is_default_buffer_dir")]
     pub buffer_dir: PathBuf,
     /// Video source configurations
     pub sources: Vec<SourceConfig>,
@@ -36,6 +37,29 @@ pub struct Config {
     /// Stream live video preview thumbnail into GUI while recording is active (disable for maximum gaming performance)
     #[serde(default = "default_enable_recording_preview")]
     pub enable_recording_preview: bool,
+    #[serde(default = "default_preview_fps")]
+    pub preview_fps: u32,
+}
+
+fn default_buffer_dir() -> PathBuf {
+    std::env::temp_dir().join("multirecording_buffer")
+}
+
+fn is_default_buffer_dir(path: &Path) -> bool {
+    path == default_buffer_dir()
+}
+
+// Older configs persisted the per-user macOS temp directory, which can change.
+fn legacy_macos_buffer(path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix("/var/folders")
+        .or_else(|_| path.strip_prefix("/private/var/folders")) else {
+        return false;
+    };
+    relative.components().count() == 4 && relative.ends_with("T/multirecording_buffer")
+}
+
+fn default_preview_fps() -> u32 {
+    60
 }
 
 fn default_enable_recording_preview() -> bool {
@@ -140,7 +164,7 @@ pub fn default_audio_tracks() -> Vec<AudioTrackConfig> {
 impl Default for Config {
     fn default() -> Self {
         let output_dir = PathBuf::from("recordings");
-        let buffer_dir = std::env::temp_dir().join("multirecording_buffer");
+        let buffer_dir = default_buffer_dir();
 
         Self {
             buffer_duration_secs: 300, // 5 minutes default
@@ -172,6 +196,7 @@ impl Default for Config {
             embed_timecode: true,
             clip_intervals: default_clip_intervals(),
             enable_recording_preview: true,
+            preview_fps: default_preview_fps(),
         }
     }
 }
@@ -180,9 +205,33 @@ impl Config {
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents = fs::read_to_string(path.as_ref())
             .with_context(|| format!("Failed to read config file at {:?}", path.as_ref()))?;
-        let config: Config = toml::from_str(&contents)
+        let mut config: Config = toml::from_str(&contents)
             .with_context(|| "Failed to parse config file format")?;
+        if legacy_macos_buffer(&config.buffer_dir) {
+            config.buffer_dir = default_buffer_dir();
+        }
+        if !matches!(config.preview_fps, 30 | 60) {
+            config.preview_fps = default_preview_fps();
+        }
         Ok(config)
+    }
+
+    /// Check both destinations before releasing devices or clearing cached segments.
+    pub fn prepare_recording_dirs(&self) -> Result<()> {
+        for (label, dir) in [("buffer", &self.buffer_dir), ("output", &self.output_dir)] {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("Cannot create {label} directory {}", dir.display()))?;
+            // An existing folder may still be read-only. Never truncate an existing file.
+            let probe = dir.join(format!(".multirecording-{}-{}.tmp",
+                std::process::id(), std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+            let file = fs::File::create_new(&probe)
+                .with_context(|| format!("Cannot write to {label} directory {}", dir.display()))?;
+            drop(file);
+            fs::remove_file(&probe)
+                .with_context(|| format!("Cannot remove test file {}", probe.display()))?;
+        }
+        Ok(())
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
@@ -217,7 +266,7 @@ impl Config {
             buf_str.contains('\\') || buf_str.contains(':')
         };
         if invalid_buffer_path || buf_str.trim().is_empty() {
-            let new_buf = std::env::temp_dir().join("multirecording_buffer");
+            let new_buf = default_buffer_dir();
             fixes.push(format!("buffer_dir {:?} -> {:?}", self.buffer_dir, new_buf));
             self.buffer_dir = new_buf;
         }
@@ -570,6 +619,32 @@ impl Config {
 mod tests {
     use super::*;
     use crate::devices::{Device, DeviceType};
+
+    #[test]
+    fn portable_buffer_directory_and_preflight() {
+        let root = std::env::temp_dir().join(format!("mr_paths_{}", std::process::id()));
+        let path = root.join("config.toml");
+        let mut cfg = Config::default();
+        cfg.save_to_file(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("buffer_dir"));
+        assert_eq!(Config::load_from_file(&path).unwrap().buffer_dir, default_buffer_dir());
+        cfg.buffer_dir = "/var/folders/r4/previous_user/T/multirecording_buffer".into();
+        cfg.save_to_file(&path).unwrap();
+        assert_eq!(Config::load_from_file(&path).unwrap().buffer_dir, default_buffer_dir());
+
+        cfg.output_dir = root.join("clips");
+        cfg.buffer_dir = root.join("custom");
+        cfg.save_to_file(&path).unwrap();
+        assert_eq!(Config::load_from_file(&path).unwrap().buffer_dir, cfg.buffer_dir);
+        cfg.prepare_recording_dirs().unwrap();
+        for dir in [&cfg.buffer_dir, &cfg.output_dir] {
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        }
+        cfg.buffer_dir = path.clone();
+        let error = cfg.prepare_recording_dirs().unwrap_err().to_string();
+        assert!(error.contains("buffer") && error.contains(&path.display().to_string()));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn test_config_defaults() {

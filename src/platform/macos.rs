@@ -521,9 +521,13 @@ impl MacOSPlatform {
     }
 
     pub fn build_preview_input_args(&self, video_device: &str) -> Vec<String> {
+        self.preview_args(video_device, 30)
+    }
+
+    fn preview_args(&self, video_device: &str, fps: u32) -> Vec<String> {
         let clean = clean_avfoundation_video_device(video_device);
         let is_screen = clean.to_lowercase().contains("screen");
-        let framerate = if is_screen { "60" } else { "30" };
+        let framerate = if is_screen { 60 } else { fps };
         vec![
             "-f".to_string(),
             "avfoundation".to_string(),
@@ -742,6 +746,10 @@ impl CapturePlatform for MacOSPlatform {
         self.primary_display_resolution()
     }
 
+    fn preferred_preview_args(&self, device: &str) -> Vec<String> {
+        self.preview_args(device, 60)
+    }
+
     fn build_preview_input_args(&self, video_device: &str) -> Vec<String> {
         self.build_preview_input_args(video_device)
     }
@@ -923,6 +931,7 @@ mod tests {
             vec!["-f", "avfoundation", "-framerate", "30", "-i", "0:none"]
         );
 
+        assert_eq!(mac.preferred_preview_args("3")[3], "60");
         let screen_args = mac.build_preview_input_args("Capture screen 0");
         assert_eq!(
             screen_args,

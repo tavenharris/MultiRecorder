@@ -70,8 +70,8 @@ flowchart TD
     end
 
     subgraph PreviewPipe["Live UI Engine (egui / eframe)"]
-        RawPipe1["Raw RGBA 320x180 Pipe"] --> Tex1["Preview Canvas 1"]
-        RawPipe2["Raw RGBA 320x180 Pipe"] --> Tex2["Preview Canvas 2"]
+        RawPipe1["Raw RGBA 480x270 Pipe"] --> Tex1["Preview Canvas 1"]
+        RawPipe2["Raw RGBA 480x270 Pipe"] --> Tex2["Preview Canvas 2"]
         PCMMon["AudioTrackMonitor (f32 PCM)"] --> VUMeters["Live VU Peak Meters"]
     end
 
@@ -176,7 +176,9 @@ cargo run --release -- gui
 - **Continuous Forward Recording**: Click **`● Record [R]`** (or tap `R`) to record going forward continuously. When finished, click **`■ Stop Recording [R]`** to instantly save and finalize the entire session to your output folder.
 - **Rolling Flashback Buffer**: Click **`▶ Start Flashback`** to begin rolling ring-buffer capture.
 - **Multi-Interval Quick Save Buttons**: While Flashback is active, click any interval button (e.g. **`⚡ 30s [1]`**, **`⚡ 1m [2]`**, **`⚡ 5m [3]`**, **`⚡ 20m [4]`**) or press keyboard shortcuts `1`..`9` (or `Space` / `F`) to instantly extract that duration.
-- **Live Video Viewports**: Watch preview video feeds locked to a crisp 16:9 aspect ratio.
+- **Live video previews** run at 480×270 with letterboxing. Under **Settings → Performance**, choose a preview limit of **60 fps** (default) or **30 fps** before starting capture. The preview counter measures how often the UI uploads a new frame. The source and display can limit visible motion.
+- **Preview during recording** adds scaling, conversion and texture upload work. Disable it for maximum recording headroom. The preview limit leaves the configured recording rate and keyframe interval unchanged.
+- **Background exports** run one at a time. Wait for the save result before requesting another clip or starting a new session.
 - **Input / Output Badges**:
   - `input`: Live probed resolution (e.g., `3024x1964 60fps` for Liquid Retina or `1920x1080 30fps` for webcams).
   - `output`: Interactive dropdown to change output resolution on the fly (`1080p60`, `1440p60`, `4K60`, `720p60`, `Native`).

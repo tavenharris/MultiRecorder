@@ -10,7 +10,7 @@ pub struct SegmentInfo {
     pub size_bytes: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RingBufferManager {
     source_name: String,
     buffer_dir: PathBuf,

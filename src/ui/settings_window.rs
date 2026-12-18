@@ -500,11 +500,22 @@ impl MultiRecordingApp {
                             .color(Color32::from_rgb(244, 244, 245)),
                     );
 
+                    let previous = self.config.preview_fps;
+                    ui.add_enabled_ui(!self.is_recording, |ui| {
+                        ui.selectable_value(&mut self.config.preview_fps, 30, "30 fps");
+                        ui.selectable_value(&mut self.config.preview_fps, 60, "60 fps");
+                    });
+                    if previous != self.config.preview_fps {
+                        let _ = self.config.save_to_file(&self.config_path);
+                        self.stop_preview_streams();
+                        self.ensure_preview_streams();
+                    }
+
                     if ui
-                        .checkbox(
+                        .add_enabled(!self.is_recording, egui::Checkbox::new(
                             &mut self.config.enable_recording_preview,
-                            "Live Video Preview in GUI during Recording (uncheck for Ultra Performance)",
-                        )
+                            "Preview during recording",
+                        ))
                         .changed()
                     {
                         let _ = self.config.save_to_file(&self.config_path);

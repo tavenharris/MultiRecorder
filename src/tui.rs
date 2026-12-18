@@ -443,13 +443,16 @@ impl TuiApp {
             return;
         }
 
+        if let Err(error) = self.config.prepare_recording_dirs() {
+            self.status_message = Some((format!("{error:#}"), Instant::now(), true));
+            return;
+        }
+
         let in_fps_1 = self.get_device_input_fps(self.game_video_idx);
         let in_fps_2 = self.get_device_input_fps(self.cam_video_idx);
 
         self.stop_audio_monitors_for_recording();
 
-        let _ = fs::create_dir_all(&self.config.buffer_dir);
-        let _ = fs::create_dir_all(&self.config.output_dir);
         let _ = RingBufferManager::wipe_buffer_dir(&self.config.buffer_dir);
 
         let dev_id1 = self

@@ -337,7 +337,7 @@ impl WindowsPlatform {
                 "-f".to_string(),
                 "gdigrab".to_string(),
                 "-framerate".to_string(),
-                "15".to_string(),
+                "60".to_string(),
                 "-i".to_string(),
                 "desktop".to_string(),
                 "-an".to_string(),
@@ -1277,7 +1277,7 @@ mod tests {
         let desk_args = win.build_preview_input_args("desktop");
         assert_eq!(
             desk_args,
-            vec!["-f", "gdigrab", "-framerate", "15", "-i", "desktop", "-an"]
+            vec!["-f", "gdigrab", "-framerate", "60", "-i", "desktop", "-an"]
         );
 
         let cam_args = win.build_preview_input_args("Integrated Camera");

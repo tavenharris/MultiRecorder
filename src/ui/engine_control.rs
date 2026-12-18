@@ -1,11 +1,8 @@
-use super::{ExportRecord, MultiRecordingApp, RecordingMode};
+use super::{MultiRecordingApp, RecordingMode};
 use crate::config::SourceConfig;
 use crate::devices::{Device, DeviceManager, DeviceType};
 use crate::recorder::{AudioTrackMonitor, PreviewStream, StreamRecorder};
-use crate::remuxer::Remuxer;
 use crate::ring_buffer::RingBufferManager;
-use std::fs;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 impl MultiRecordingApp {
@@ -139,7 +136,10 @@ impl MultiRecordingApp {
                 .map(|d| d.name.to_lowercase().contains("screen") || d.id.eq_ignore_ascii_case("desktop"))
                 .unwrap_or(false);
             let mut ps1 = PreviewStream::new(dev1, is_screen);
-            let _ = ps1.start();
+            ps1.configure_preview(&self.preview_ctx, self.config.preview_fps);
+            if let Err(error) = ps1.start() {
+                self.status_message = Some((error.to_string(), Instant::now(), true));
+            }
             self.preview_stream_1 = Some(ps1);
         }
 
@@ -158,7 +158,10 @@ impl MultiRecordingApp {
                 .map(|d| d.name.to_lowercase().contains("screen") || d.id.eq_ignore_ascii_case("desktop"))
                 .unwrap_or(false);
             let mut ps2 = PreviewStream::new(dev2, is_screen);
-            let _ = ps2.start();
+            ps2.configure_preview(&self.preview_ctx, self.config.preview_fps);
+            if let Err(error) = ps2.start() {
+                self.status_message = Some((error.to_string(), Instant::now(), true));
+            }
             self.preview_stream_2 = Some(ps2);
         }
 
@@ -179,11 +182,9 @@ impl MultiRecordingApp {
             }
             self.audio_levels[i] = (0.0, 0.0);
         }
+        self.preview_rates = Default::default();
         self.preview_texture_1 = None;
         self.preview_texture_2 = None;
-        self.last_preview_seq_1 = 0;
-        self.last_preview_seq_2 = 0;
-        std::thread::sleep(Duration::from_millis(250));
     }
 
     pub(crate) fn sync_device_selections(&mut self) {
@@ -291,6 +292,10 @@ impl MultiRecordingApp {
     }
 
     pub fn start_engine(&mut self, mode: RecordingMode) {
+        if self.pending_export.is_some() {
+            self.status_message = Some(("Finishing the previous export…".into(), Instant::now(), false));
+            return;
+        }
         if self.is_recording {
             return;
         }
@@ -304,13 +309,15 @@ impl MultiRecordingApp {
             return;
         }
 
+        if let Err(error) = self.config.prepare_recording_dirs() {
+            self.status_message = Some((format!("{error:#}"), Instant::now(), true));
+            return;
+        }
+
         let (_, in_fps_1) = self.parse_input_res_fps(0);
         let (_, in_fps_2) = self.parse_input_res_fps(1);
 
         self.stop_preview_streams();
-
-        let _ = fs::create_dir_all(&self.config.buffer_dir);
-        let _ = fs::create_dir_all(&self.config.output_dir);
 
         // Wipe any previous un-saved cached segments in buffer_dir when starting a fresh session
         let _ = RingBufferManager::wipe_buffer_dir(&self.config.buffer_dir);
@@ -352,8 +359,6 @@ impl MultiRecordingApp {
 
         let _ = self.config.save_to_file(&self.config_path);
 
-        self.last_preview_seq_1 = 0;
-        self.last_preview_seq_2 = 0;
         self.managers.clear();
         self.recorders.clear();
 
@@ -402,6 +407,7 @@ impl MultiRecordingApp {
                 self.config.audio_bitrate.clone(),
                 self.config.enable_recording_preview,
             );
+            recorder.configure_preview(&self.preview_ctx, self.config.preview_fps);
             if let Err(e) = recorder.start(&self.config.buffer_dir) {
                 self.status_message = Some((
                     format!("Failed to start stream [{}]: {}", src.name, e),
@@ -415,6 +421,10 @@ impl MultiRecordingApp {
         }
 
         if success {
+            self.buffer_worker = Some(super::BufferWorker::start(
+                self.managers.clone(),
+                (mode == RecordingMode::Flashback).then(|| Duration::from_secs(self.config.buffer_duration_secs)),
+            ));
             self.is_recording = true;
             self.recording_mode = Some(mode);
             self.recording_started_at = Some(Instant::now());
@@ -442,6 +452,8 @@ impl MultiRecordingApp {
             return;
         }
 
+        self.buffer_worker = None;
+        self.poll_export();
         for recorder in &mut self.recorders {
             let _ = recorder.stop();
         }
@@ -454,11 +466,12 @@ impl MultiRecordingApp {
         }
         self.managers.clear();
 
+        self.preview_rates = Default::default();
+        self.preview_texture_1 = None;
+        self.preview_texture_2 = None;
         self.is_recording = false;
         self.recording_mode = None;
         self.recording_started_at = None;
-        self.last_preview_seq_1 = 0;
-        self.last_preview_seq_2 = 0;
         self.ensure_preview_streams();
         self.status_message = Some((
             "Flashback stopped. Buffer reset & cleared.".to_string(),
@@ -483,271 +496,60 @@ impl MultiRecordingApp {
             .recording_started_at
             .map(|t| t.elapsed())
             .unwrap_or(Duration::from_secs(0));
-        let timestamp = Remuxer::generate_session_timestamp();
-        let mut exported_files = Vec::new();
-        let mut total_size = 0.0;
-
-        let out_ext = if self.config.output_format.trim().is_empty() {
-            "mp4"
-        } else {
-            &self.config.output_format
-        };
-
-        // Extract shared start timecode
-        let shared_timecode = if self.config.embed_timecode {
-            let mut found_tc = None;
-            for mgr in &self.managers {
-                if let Ok(segs) = mgr.list_segments() {
-                    if !segs.is_empty() {
-                        let paths: Vec<PathBuf> = segs.iter().map(|s| s.path.clone()).collect();
-                        found_tc = Some(Remuxer::extract_start_timecode_from_segments(&paths));
-                        break;
-                    }
-                }
-            }
-            found_tc
-        } else {
-            None
-        };
-
-        // 2. Stitch all segments for each manager
-        for (idx, mgr) in self.managers.iter().enumerate() {
-            let segments: Vec<PathBuf> = match mgr.list_segments() {
-                Ok(segs) => segs.into_iter().map(|s| s.path).collect(),
-                Err(e) => {
-                    self.status_message = Some((
-                        format!("Error listing segments: {}", e),
-                        Instant::now(),
-                        true,
-                    ));
-                    continue;
-                }
-            };
-
-            if segments.is_empty() {
-                continue;
-            }
-
-            let out_file = self.config.output_dir.join(format!(
-                "Recording_{}_{}.{}",
-                timestamp,
-                mgr.source_name(),
-                out_ext
-            ));
-
-            if let Err(e) =
-                Remuxer::stitch_segments(&segments, &out_file, shared_timecode.as_deref())
-            {
-                self.status_message = Some((
-                    format!("Remuxing recording failed: {}", e),
-                    Instant::now(),
-                    true,
-                ));
-                continue;
-            }
-
-            if let Ok(meta) = fs::metadata(&out_file) {
-                total_size += meta.len() as f64 / (1024.0 * 1024.0);
-            }
-            exported_files.push(out_file.clone());
-
-            // Export standalone synchronized Broadcast WAV (.wav) files for each enabled audio track from Stream 1
-            if idx == 0 {
-                if let Ok(wav_files) = Remuxer::export_separate_audio_tracks(
-                    &out_file,
-                    &self.config.output_dir,
-                    "Recording",
-                    &timestamp,
-                    &self.config.audio_tracks,
-                    shared_timecode.as_deref(),
-                ) {
-                    for wav in wav_files {
-                        if let Ok(meta) = fs::metadata(&wav) {
-                            total_size += meta.len() as f64 / (1024.0 * 1024.0);
-                        }
-                        exported_files.push(wav);
-                    }
-                }
-            }
-        }
-
-        // 3. Clear temporary buffer directory now that continuous file has been created
-        let _ = RingBufferManager::wipe_buffer_dir(&self.config.buffer_dir);
-        for mgr in &self.managers {
-            let _ = mgr.wipe_all();
-        }
+        self.submit_export(elapsed);
         self.managers.clear();
-
+        self.preview_rates = Default::default();
+        self.preview_texture_1 = None;
+        self.preview_texture_2 = None;
         self.is_recording = false;
         self.recording_mode = None;
         self.recording_started_at = None;
-        self.last_preview_seq_1 = 0;
-        self.last_preview_seq_2 = 0;
         self.ensure_preview_streams();
-
-        if let Some(first) = exported_files.first() {
-            self.recent_exports.insert(
-                0,
-                ExportRecord {
-                    timestamp: timestamp.clone(),
-                    path: first.clone(),
-                    duration_secs: elapsed.as_secs(),
-                    size_mb: total_size,
-                },
-            );
-        }
-
-        let dur_str = if elapsed.as_secs() >= 3600 {
-            format!(
-                "{}:{:02}:{:02}",
-                elapsed.as_secs() / 3600,
-                (elapsed.as_secs() % 3600) / 60,
-                elapsed.as_secs() % 60
-            )
-        } else {
-            format!("{}:{:02}", elapsed.as_secs() / 60, elapsed.as_secs() % 60)
-        };
-
-        if !exported_files.is_empty() {
-            self.status_message = Some((
-                format!(
-                    "🎬 Recording saved! ({}, {:.1} MB, {} file{})",
-                    dur_str,
-                    total_size,
-                    exported_files.len(),
-                    if exported_files.len() > 1 { "s" } else { "" }
-                ),
-                Instant::now(),
-                false,
-            ));
-        } else {
-            self.status_message = Some((
-                "Recording stopped (no segments captured).".to_string(),
-                Instant::now(),
-                false,
-            ));
-        }
     }
 
     pub fn trigger_flashback(&mut self, duration_secs: u64) {
-        let start = Instant::now();
-        let timestamp = Remuxer::generate_session_timestamp();
-        let target_duration = Duration::from_secs(duration_secs);
+        if self.recording_mode == Some(RecordingMode::Flashback) {
+            self.submit_export(Duration::from_secs(duration_secs));
+        }
+    }
 
-        let mut exported_files = Vec::new();
-        let mut total_size = 0.0;
-
-        // Compute synchronized session start timecode across both streams
-        let shared_timecode = if self.config.embed_timecode {
-            let mut found_tc = None;
-            for mgr in &self.managers {
-                if let Ok(segs) = mgr.get_segments_for_duration(target_duration) {
-                    if !segs.is_empty() {
-                        found_tc = Some(Remuxer::extract_start_timecode_from_segments(&segs));
-                        break;
-                    }
-                }
-            }
-            found_tc.or_else(|| {
-                let start_time =
-                    chrono::Local::now() - chrono::Duration::seconds(duration_secs as i64);
-                Some(start_time.format("%H:%M:%S:00").to_string())
-            })
-        } else {
-            None
-        };
-
-        for (idx, mgr) in self.managers.iter().enumerate() {
-            let segments = match mgr.get_segments_for_duration(target_duration) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.status_message = Some((
-                        format!("Error getting segments: {}", e),
-                        Instant::now(),
-                        true,
-                    ));
-                    return;
-                }
-            };
-
-            if segments.is_empty() {
-                self.status_message = Some((
-                    format!(
-                        "No segments ready yet for stream [{}]! Wait 3-5 seconds.",
-                        mgr.source_name()
-                    ),
-                    Instant::now(),
-                    true,
-                ));
-                return;
-            }
-
-            let out_ext = if self.config.output_format.trim().is_empty() {
-                "mp4"
+    fn submit_export(&mut self, duration: Duration) {
+        if let Some(worker) = &self.buffer_worker {
+            if self.pending_export.is_none() {
+                self.pending_export = Some(worker.submit(self.config.clone(), duration));
+                self.status_message = Some(("Saving recording…".into(), Instant::now(), false));
             } else {
-                &self.config.output_format
-            };
-            let out_file = self.config.output_dir.join(format!(
-                "Flashback_{}_{}.{}",
-                timestamp,
-                mgr.source_name(),
-                out_ext
-            ));
-
-            if let Err(e) =
-                Remuxer::stitch_segments(&segments, &out_file, shared_timecode.as_deref())
-            {
-                self.status_message =
-                    Some((format!("Remuxing failed: {}", e), Instant::now(), true));
-                return;
-            }
-
-            if let Ok(meta) = fs::metadata(&out_file) {
-                total_size += meta.len() as f64 / (1024.0 * 1024.0);
-            }
-            exported_files.push(out_file.clone());
-
-            // Export standalone synchronized Broadcast WAV (.wav) files for each enabled audio track from Stream 1
-            if idx == 0 {
-                if let Ok(wav_files) = Remuxer::export_separate_audio_tracks(
-                    &out_file,
-                    &self.config.output_dir,
-                    "Flashback",
-                    &timestamp,
-                    &self.config.audio_tracks,
-                    shared_timecode.as_deref(),
-                ) {
-                    for wav in wav_files {
-                        if let Ok(meta) = fs::metadata(&wav) {
-                            total_size += meta.len() as f64 / (1024.0 * 1024.0);
-                        }
-                        exported_files.push(wav);
-                    }
-                }
+                self.status_message = Some((
+                    "Export in progress. Try again when it finishes.".into(),
+                    Instant::now(),
+                    false,
+                ));
             }
         }
+    }
 
-        let elapsed = start.elapsed();
-        if let Some(first) = exported_files.first() {
-            self.recent_exports.insert(
-                0,
-                ExportRecord {
-                    timestamp: timestamp.clone(),
-                    path: first.clone(),
-                    duration_secs,
-                    size_mb: total_size,
-                },
-            );
+    pub(super) fn poll_export(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.pending_export else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Buffer worker stopped")),
+        };
+        self.pending_export = None;
+        if !self.is_recording {
+            self.buffer_worker = None;
         }
-
-        self.status_message = Some((
-            format!(
-                "⚡ Flashback saved in {:.2}s! ({} files exported)",
-                elapsed.as_secs_f32(),
-                exported_files.len()
-            ),
-            Instant::now(),
-            false,
-        ));
+        let (message, error) = match result {
+            Ok(export) => {
+                let message = format!("Saved {} ({:.1} MB)", export.path.display(), export.size_mb);
+                self.recent_exports.insert(0, export);
+                (message, false)
+            }
+            Err(e) => (format!("Export failed: {e}"), true),
+        };
+        self.status_message = Some((message, Instant::now(), error));
     }
 }

@@ -212,15 +212,7 @@ impl MultiRecordingApp {
                         ui.add_space(18.0);
 
                         // Metrics: 0 Mb/s (0 MB) when idle, active write rate and disk buffer size when recording
-                        let total_size_mb: f64 = if self.is_recording {
-                            self.managers
-                                .iter()
-                                .filter_map(|m| m.get_stats().ok())
-                                .map(|s| s.total_size_mb)
-                                .sum()
-                        } else {
-                            0.0
-                        };
+                        let total_size_mb = self.buffer_worker.as_ref().map_or(0.0, |w| w.size_mb());
                         let size_str = if total_size_mb >= 1024.0 {
                             format!("({:.1} GB)", total_size_mb / 1024.0)
                         } else {

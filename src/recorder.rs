@@ -1,11 +1,13 @@
 use crate::config::{AudioTrackConfig, SourceConfig};
+use crate::platform::CapturePlatform;
 use anyhow::{bail, Context, Result};
+use eframe::egui;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -13,7 +15,75 @@ use std::time::Duration;
 pub const PREVIEW_WIDTH: usize = 480;
 pub const PREVIEW_HEIGHT: usize = 270;
 pub const PREVIEW_FRAME_SIZE: usize = PREVIEW_WIDTH * PREVIEW_HEIGHT * 4;
-pub const PREVIEW_FPS: u32 = 15;
+
+fn preview_filter(limit: u32) -> String {
+    // Cap before scaling. A slower camera should not generate duplicate texture uploads.
+    format!("fps='if(gt(source_fps,0),min(source_fps,{limit}),{limit})',scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black")
+}
+
+fn recording_filter(resolution: Option<&str>, fps: u32, preview: Option<u32>) -> String {
+    let rec = match resolution.and_then(|res| res.split_once('x')) {
+        Some((w,h)) => format!("scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps}"),
+        None => format!("fps={fps}"),
+    };
+    match preview {
+        Some(limit) => format!(
+            "[0:v]split=2[rec_raw][prev_raw];[rec_raw]{rec}[rec];[prev_raw]{}[prev]",
+            preview_filter(limit)
+        ),
+        None => format!("[0:v]{rec}[rec]"),
+    }
+}
+
+// Only swap buffers under the lock. A slow renderer skips stale frames
+// without ever blocking the recording subprocess on texture uploads.
+#[derive(Default)]
+struct PreviewFrames {
+    pending: Arc<Mutex<(Vec<u8>, bool)>>,
+    ctx: Option<egui::Context>,
+    fps: u32,
+}
+
+impl PreviewFrames {
+    fn limit(&self) -> u32 {
+        if self.fps == 30 {
+            30
+        } else {
+            60
+        }
+    }
+
+    fn drain(&self, mut stdout: impl std::io::Read + Send + 'static) -> thread::JoinHandle<()> {
+        let pending = self.pending.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let mut buf = vec![0; PREVIEW_FRAME_SIZE];
+            while stdout.read_exact(&mut buf).is_ok() {
+                let mut slot = pending.lock().unwrap();
+                let wake = !slot.1;
+                std::mem::swap(&mut slot.0, &mut buf);
+                slot.1 = true;
+                drop(slot);
+                if wake {
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint();
+                    }
+                }
+                buf.resize(PREVIEW_FRAME_SIZE, 0);
+            }
+        })
+    }
+
+    fn take(&self, scratch: &mut Vec<u8>) -> bool {
+        let mut slot = self.pending.lock().unwrap();
+        if !slot.1 {
+            return false;
+        }
+        std::mem::swap(&mut slot.0, scratch);
+        slot.1 = false;
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StreamHealth {
@@ -81,16 +151,21 @@ fn get_fps_regex() -> &'static regex::Regex {
     FPS_REGEX.get_or_init(|| regex::Regex::new(r"(\d+(?:\.\d+)?)\s*(?:fps|tbr)").expect("valid fps regex"))
 }
 
-fn parse_detected_format(line: &str, default_fps: u32, force_default_fps: bool) -> Option<String> {
+fn parse_detected_format(line: &str, default_fps: u32) -> Option<String> {
     if line.contains("Stream #0:0") && line.contains("Video:") {
-        let res = get_res_regex().captures(line).and_then(|c| c.get(1)).map(|m| m.as_str().to_string());
-        let fps = if force_default_fps {
-            format!("{}fps", default_fps)
-        } else {
-            get_fps_regex().captures(line).and_then(|c| c.get(1)).map(|m| {
-                let n: f32 = m.as_str().parse().unwrap_or(default_fps as f32);
-                format!("{}fps", n.round() as u32)
-            }).unwrap_or_else(|| format!("{}fps", default_fps))
+        let res = get_res_regex()
+            .captures(line)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string());
+        let fps = {
+            get_fps_regex()
+                .captures(line)
+                .and_then(|c| c.get(1))
+                .map(|m| {
+                    let n: f32 = m.as_str().parse().unwrap_or(default_fps as f32);
+                    format!("{}fps", n.round() as u32)
+                })
+                .unwrap_or_else(|| format!("{}fps", default_fps))
         };
         if let Some(res) = res {
             return Some(format!("{}  {}", res, fps));
@@ -133,9 +208,9 @@ fn stop_child_gracefully(mut child: Child, name: &str, timeout: Duration) {
 pub struct PreviewStream {
     video_device: String,
     is_screen: bool,
+    fallback_attempted: bool,
     child: Option<Child>,
-    latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
-    frame_seq: Arc<AtomicU64>,
+    frames: PreviewFrames,
     detected_format: Arc<Mutex<Option<String>>>,
 }
 
@@ -144,9 +219,9 @@ impl PreviewStream {
         Self {
             video_device,
             is_screen,
+            fallback_attempted: false,
             child: None,
-            latest_frame: Arc::new(Mutex::new(None)),
-            frame_seq: Arc::new(AtomicU64::new(0)),
+            frames: PreviewFrames::default(),
             detected_format: Arc::new(Mutex::new(None)),
         }
     }
@@ -154,11 +229,13 @@ impl PreviewStream {
     pub fn start(&mut self) -> Result<()> {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-y", "-fflags", "nobuffer", "-flags", "low_delay"]);
-        cmd.args(crate::platform::CurrentPlatform.build_preview_input_args(&self.video_device));
-        let vf = format!(
-            "scale={}:{}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,fps={}",
-            PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_FPS
-        );
+        let platform = crate::platform::CurrentPlatform;
+        cmd.args(if self.fallback_attempted {
+            platform.build_preview_input_args(&self.video_device)
+        } else {
+            platform.preferred_preview_args(&self.video_device)
+        });
+        let vf = preview_filter(self.frames.limit());
         cmd.args([
             "-vf", &vf,
             "-f", "rawvideo",
@@ -175,23 +252,7 @@ impl PreviewStream {
         })?;
 
         if let Some(stdout) = child.stdout.take() {
-            let frame_arc = Arc::clone(&self.latest_frame);
-            let frame_seq = Arc::clone(&self.frame_seq);
-            thread::spawn(move || {
-                use std::io::Read;
-                let mut reader = BufReader::with_capacity(PREVIEW_FRAME_SIZE, stdout);
-                let mut buf = vec![0u8; PREVIEW_FRAME_SIZE];
-                while reader.read_exact(&mut buf).is_ok() {
-                    if let Ok(mut lock) = frame_arc.lock() {
-                        if let Some(existing) = lock.as_mut() {
-                            std::mem::swap(existing, &mut buf);
-                        } else {
-                            *lock = Some(buf.clone());
-                        }
-                    }
-                    frame_seq.fetch_add(1, Ordering::Release);
-                }
-            });
+            self.frames.drain(stdout);
         }
 
         if let Some(stderr) = child.stderr.take() {
@@ -199,13 +260,13 @@ impl PreviewStream {
             let is_screen = self.is_screen
                 || self.video_device.eq_ignore_ascii_case("desktop")
                 || self.video_device.to_lowercase().contains("screen");
-            let default_fps = if is_screen { 60 } else { 30 };
+            let default_fps = if is_screen && !self.fallback_attempted { 60 } else { 30 };
             thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 let mut found = false;
                 for line in reader.lines().map_while(Result::ok) {
                     if !found {
-                        if let Some(fmt_str) = parse_detected_format(&line, default_fps, is_screen) {
+                        if let Some(fmt_str) = parse_detected_format(&line, default_fps) {
                             if let Ok(mut lock) = fmt_arc.lock() {
                                 *lock = Some(fmt_str);
                                 found = true;
@@ -220,12 +281,37 @@ impl PreviewStream {
         Ok(())
     }
 
-    pub fn get_latest_frame(&self) -> Option<Vec<u8>> {
-        self.latest_frame.lock().ok().and_then(|f| f.clone())
+    // AVFoundation can reject a requested 60 Hz mode. Retry once at the
+    // conservative rate only after the first process has released the device.
+    pub fn poll_startup(&mut self) -> Result<()> {
+        if self.child.is_none() {
+            return Ok(());
+        }
+        if let Some(child) = &mut self.child {
+            if let Some(status) = child.try_wait()? {
+                self.child = None;
+                let platform = crate::platform::CurrentPlatform;
+                if !self.fallback_attempted
+                    && platform.preferred_preview_args(&self.video_device)
+                        != platform.build_preview_input_args(&self.video_device)
+                {
+                    self.fallback_attempted = true;
+                    self.detected_format = Arc::new(Mutex::new(None));
+                    return self.start();
+                }
+                bail!("Preview for {} exited ({status})", self.video_device);
+            }
+        }
+        Ok(())
     }
 
-    pub fn frame_seq(&self) -> u64 {
-        self.frame_seq.load(Ordering::Acquire)
+    pub fn configure_preview(&mut self, ctx: &egui::Context, fps: u32) {
+        self.frames.ctx = Some(ctx.clone());
+        self.frames.fps = fps;
+    }
+
+    pub fn take_preview(&self, scratch: &mut Vec<u8>) -> bool {
+        self.frames.take(scratch)
     }
 
     pub fn get_detected_format(&self) -> Option<String> {
@@ -258,8 +344,7 @@ pub struct StreamRecorder {
     enable_preview: bool,
     recent_logs: Arc<Mutex<VecDeque<String>>>,
     log_file_path: PathBuf,
-    latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
-    frame_seq: Arc<AtomicU64>,
+    frames: PreviewFrames,
     detected_format: Arc<Mutex<Option<String>>>,
     health_metrics: Arc<Mutex<StreamHealth>>,
 }
@@ -271,7 +356,7 @@ impl StreamRecorder {
         segment_duration_secs: u64,
         audio_bitrate: String,
     ) -> Self {
-        Self::with_preview(source, audio_tracks, segment_duration_secs, audio_bitrate, true)
+        Self::with_preview(source, audio_tracks, segment_duration_secs, audio_bitrate, false)
     }
 
     pub fn with_preview(
@@ -294,8 +379,7 @@ impl StreamRecorder {
             enable_preview,
             recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(50))),
             log_file_path,
-            latest_frame: Arc::new(Mutex::new(None)),
-            frame_seq: Arc::new(AtomicU64::new(0)),
+            frames: PreviewFrames::default(),
             detected_format: Arc::new(Mutex::new(None)),
             health_metrics: Arc::new(Mutex::new(StreamHealth::default())),
         }
@@ -317,12 +401,13 @@ impl StreamRecorder {
         }
     }
 
-    pub fn get_latest_frame(&self) -> Option<Vec<u8>> {
-        self.latest_frame.lock().ok().and_then(|f| f.clone())
+    pub fn configure_preview(&mut self, ctx: &egui::Context, fps: u32) {
+        self.frames.ctx = Some(ctx.clone());
+        self.frames.fps = fps;
     }
 
-    pub fn frame_seq(&self) -> u64 {
-        self.frame_seq.load(Ordering::Acquire)
+    pub fn take_preview(&self, scratch: &mut Vec<u8>) -> bool {
+        self.frames.take(scratch)
     }
 
     pub fn log_file_path(&self) -> &Path {
@@ -339,9 +424,7 @@ impl StreamRecorder {
         let fps = if raw_fps < 24 { 30 } else { raw_fps };
         let gop_size = fps * self.segment_duration_secs as u32;
 
-        let is_camera = self.source.name.to_lowercase().contains("cam")
-            || self.source.name.to_lowercase().contains("face");
-        let in_fps = if is_camera { 30 } else { fps.min(60) };
+        let in_fps = fps.min(60);
 
         let enabled_tracks: Vec<&AudioTrackConfig> = self
             .audio_tracks
@@ -359,56 +442,10 @@ impl StreamRecorder {
             &enabled_configs,
         ));
 
-        if self.enable_preview {
-            // Filter complex: split video into [rec] and [prev] with locked 16:9 aspect ratio, padding, and fast bilinear scaling
-            let filter_str = if let Some(res) = &self.source.resolution {
-                if let Some((w, h)) = res.split_once('x') {
-                    format!(
-                        "[0:v]split=2[rec_raw][prev_raw];\
-                         [rec_raw]scale={}:{}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,fps={}[rec];\
-                         [prev_raw]scale={}:{}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,fps={}[prev]",
-                        w, h, w, h, fps,
-                        PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_FPS
-                    )
-                } else {
-                    format!(
-                        "[0:v]split=2[rec_raw][prev_raw];\
-                         [rec_raw]fps={}[rec];\
-                         [prev_raw]scale={}:{}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,fps={}[prev]",
-                        fps,
-                        PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_FPS
-                    )
-                }
-            } else {
-                format!(
-                    "[0:v]split=2[rec_raw][prev_raw];\
-                     [rec_raw]fps={}[rec];\
-                     [prev_raw]scale={}:{}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,fps={}[prev]",
-                    fps,
-                    PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_WIDTH, PREVIEW_HEIGHT, PREVIEW_FPS
-                )
-            };
-
-            cmd.args(["-filter_complex", &filter_str]);
-            cmd.args(["-map", "[rec]"]);
-        } else {
-            // Preview bypassed: direct single-pass filter with zero split and zero preview pipe overhead
-            let filter_str = if let Some(res) = &self.source.resolution {
-                if let Some((w, h)) = res.split_once('x') {
-                    format!(
-                        "[0:v]scale={}:{}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,fps={}[rec]",
-                        w, h, w, h, fps
-                    )
-                } else {
-                    format!("[0:v]fps={}[rec]", fps)
-                }
-            } else {
-                format!("[0:v]fps={}[rec]", fps)
-            };
-
-            cmd.args(["-filter_complex", &filter_str]);
-            cmd.args(["-map", "[rec]"]);
-        }
+        let filter = recording_filter(
+            self.source.resolution.as_deref(), fps, self.enable_preview.then(|| self.frames.limit()),
+        );
+        cmd.args(["-filter_complex", &filter, "-map", "[rec]"]);
 
         // Map each audio stream as a discrete track with title/handler metadata and enabled disposition for Premiere Pro / DaVinci Resolve
         for (i, track) in enabled_tracks.iter().enumerate() {
@@ -515,23 +552,7 @@ impl StreamRecorder {
 
         // Background thread to continuously read live preview frames from stdout
         if let Some(stdout) = child.stdout.take() {
-            let frame_arc = Arc::clone(&self.latest_frame);
-            let frame_seq = Arc::clone(&self.frame_seq);
-            thread::spawn(move || {
-                use std::io::Read;
-                let mut reader = BufReader::with_capacity(PREVIEW_FRAME_SIZE, stdout);
-                let mut buf = vec![0u8; PREVIEW_FRAME_SIZE];
-                while reader.read_exact(&mut buf).is_ok() {
-                    if let Ok(mut lock) = frame_arc.lock() {
-                        if let Some(existing) = lock.as_mut() {
-                            std::mem::swap(existing, &mut buf);
-                        } else {
-                            *lock = Some(buf.clone());
-                        }
-                    }
-                    frame_seq.fetch_add(1, Ordering::Release);
-                }
-            });
+            self.frames.drain(stdout);
         }
 
         // Background thread to continuously drain stderr, avoid pipe stall, and capture live logs
@@ -557,9 +578,9 @@ impl StreamRecorder {
                         }
                     }
 
-                    if let Some(fmt_str) = parse_detected_format(line, 60, false) {
+                    if let Some(fmt_str) = parse_detected_format(line, fps) {
                         if let Ok(mut lock) = fmt_arc.lock() {
-                            *lock = Some(fmt_str);
+                            lock.get_or_insert(fmt_str);
                         }
                     }
 
@@ -616,11 +637,13 @@ impl StreamRecorder {
             match child.try_wait()? {
                 Some(status) => {
                     let recent = self.get_recent_logs();
-                    let start = recent.len().saturating_sub(5);
-                    let err_summary = recent[start..].join("\n");
+                    // The final AAC statistics often hide the original muxer failure.
+                    let start = recent.iter().position(|line| line.contains("Failed to open segment"))
+                        .unwrap_or_else(|| recent.len().saturating_sub(5));
+                    let err_summary = recent[start..].iter().take(5).cloned().collect::<Vec<_>>().join("\n");
 
                     bail!(
-                        "Stream [{}] stopped unexpectedly (exit: {}).\nLast log lines:\n{}",
+                        "Stream [{}] stopped unexpectedly (exit: {}).\nFFmpeg details:\n{}",
                         self.source.name,
                         status,
                         if err_summary.is_empty() { "No stderr captured" } else { &err_summary }
@@ -794,6 +817,77 @@ impl Drop for AudioTrackMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_renderer_only_receives_latest_complete_frame() {
+        let frames = PreviewFrames::default();
+        let mut bytes = vec![1; PREVIEW_FRAME_SIZE];
+        bytes.extend(vec![2; PREVIEW_FRAME_SIZE]);
+        bytes.extend([3; 100]);
+        frames.drain(std::io::Cursor::new(bytes)).join().unwrap();
+        let mut scratch = Vec::new();
+        assert!(frames.take(&mut scratch));
+        assert_eq!(scratch.len(), PREVIEW_FRAME_SIZE);
+        assert!(scratch.iter().all(|b| *b == 2));
+        assert!(!frames.take(&mut scratch));
+    }
+
+    #[test]
+    fn preview_preserves_recorded_frames_and_caps_before_scaling() {
+        assert!(preview_filter(60).starts_with("fps="));
+        assert_eq!(recording_filter(None, 60, None), "[0:v]fps=60[rec]");
+        // Compare actual output timestamps and checksums, without opening capture devices.
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            assert!(std::env::var_os("CI").is_none(), "CI requires FFmpeg");
+            return;
+        }
+        let run = |input: u32, limit: Option<u32>| {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size=320x240:rate={input}:duration=1"),
+                "-filter_complex",
+                &recording_filter(Some("320x180"), input, limit),
+                "-map",
+                "[rec]",
+                "-f",
+                "framemd5",
+                "pipe:1",
+            ]);
+            if limit.is_some() {
+                cmd.args([
+                    "-map", "[prev]", "-pix_fmt", "rgba", "-f", "framemd5", "pipe:2",
+                ]);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let count = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .filter(|l| l.starts_with("0,"))
+                .count();
+            assert_eq!(count, limit.map_or(0, |fps| fps.min(input)) as usize);
+            output.stdout
+        };
+        let baseline = run(60, None);
+        assert_eq!(
+            String::from_utf8_lossy(&baseline)
+                .lines()
+                .filter(|l| l.starts_with("0,"))
+                .count(),
+            60
+        );
+        assert_eq!(run(60, Some(60)), baseline);
+        assert_eq!(run(60, Some(30)), baseline);
+        assert_eq!(run(30, Some(60)), run(30, None));
+    }
 
     #[test]
     fn test_parse_progress_metrics_realtime() {
