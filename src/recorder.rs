@@ -12,24 +12,51 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-pub const PREVIEW_WIDTH: usize = 480;
-pub const PREVIEW_HEIGHT: usize = 270;
-pub const PREVIEW_FRAME_SIZE: usize = PREVIEW_WIDTH * PREVIEW_HEIGHT * 4;
+pub const PREVIEW_WIDTH: usize = 960;
+pub const PREVIEW_HEIGHT: usize = 540;
 
-fn preview_filter(limit: u32) -> String {
-    // Cap before scaling. A slower camera should not generate duplicate texture uploads.
-    format!("fps='if(gt(source_fps,0),min(source_fps,{limit}),{limit})',scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black")
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum PreviewFormat {
+    #[default]
+    Rgba,
+    Nv12,
 }
 
-fn recording_filter(resolution: Option<&str>, fps: u32, preview: Option<u32>) -> String {
+impl PreviewFormat {
+    fn pixel_format(self) -> &'static str {
+        match self {
+            Self::Rgba => "rgba",
+            Self::Nv12 => "nv12",
+        }
+    }
+
+    pub fn frame_size(self) -> usize {
+        let pixels = PREVIEW_WIDTH * PREVIEW_HEIGHT;
+        match self {
+            Self::Rgba => pixels * 4,
+            Self::Nv12 => pixels * 3 / 2,
+        }
+    }
+
+    fn filter(self, limit: u32) -> String {
+        // Normalize the preview only. The shader expects studio-range BT.601.
+        let color = match self {
+            Self::Rgba => "",
+            Self::Nv12 => ":out_color_matrix=bt601:out_range=tv",
+        };
+        format!("fps='if(gt(source_fps,0),min(source_fps,{limit}),{limit})',scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:flags=fast_bilinear:force_original_aspect_ratio=decrease{color},pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black")
+    }
+}
+
+fn recording_filter(resolution: Option<&str>, fps: u32, preview: Option<(PreviewFormat, u32)>) -> String {
     let rec = match resolution.and_then(|res| res.split_once('x')) {
         Some((w,h)) => format!("scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps}"),
         None => format!("fps={fps}"),
     };
     match preview {
-        Some(limit) => format!(
+        Some((format, limit)) => format!(
             "[0:v]split=2[rec_raw][prev_raw];[rec_raw]{rec}[rec];[prev_raw]{}[prev]",
-            preview_filter(limit)
+            format.filter(limit)
         ),
         None => format!("[0:v]{rec}[rec]"),
     }
@@ -40,6 +67,8 @@ fn recording_filter(resolution: Option<&str>, fps: u32, preview: Option<u32>) ->
 #[derive(Default)]
 struct PreviewFrames {
     pending: Arc<Mutex<(Vec<u8>, bool)>>,
+    format: PreviewFormat,
+    throttle: Arc<AtomicU32>,
     ctx: Option<egui::Context>,
     fps: u32,
 }
@@ -55,10 +84,19 @@ impl PreviewFrames {
 
     fn drain(&self, mut stdout: impl std::io::Read + Send + 'static) -> thread::JoinHandle<()> {
         let pending = self.pending.clone();
+        let frame_size = self.format.frame_size();
+        let throttle = self.throttle.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let mut buf = vec![0; PREVIEW_FRAME_SIZE];
+            let mut buf = vec![0; frame_size];
+            let mut last = std::time::Instant::now();
             while stdout.read_exact(&mut buf).is_ok() {
+                // Always drain FFmpeg. Under load, drop before waking egui or uploading.
+                let interval = throttle.load(Ordering::Relaxed);
+                if interval > 0 && last.elapsed() < Duration::from_millis(interval.into()) {
+                    continue;
+                }
+                last = std::time::Instant::now();
                 let mut slot = pending.lock().unwrap();
                 let wake = !slot.1;
                 std::mem::swap(&mut slot.0, &mut buf);
@@ -69,7 +107,7 @@ impl PreviewFrames {
                         ctx.request_repaint();
                     }
                 }
-                buf.resize(PREVIEW_FRAME_SIZE, 0);
+                buf.resize(frame_size, 0);
             }
         })
     }
@@ -235,11 +273,12 @@ impl PreviewStream {
         } else {
             platform.preferred_preview_args(&self.video_device)
         });
-        let vf = preview_filter(self.frames.limit());
+        let vf = self.frames.format.filter(self.frames.limit());
         cmd.args([
             "-vf", &vf,
             "-f", "rawvideo",
-            "-pix_fmt", "rgba",
+            "-pix_fmt", self.frames.format.pixel_format(),
+            "-threads:v", "1",
             "-flush_packets", "1",
             "pipe:1",
         ]);
@@ -305,7 +344,8 @@ impl PreviewStream {
         Ok(())
     }
 
-    pub fn configure_preview(&mut self, ctx: &egui::Context, fps: u32) {
+    pub fn configure_preview(&mut self, ctx: &egui::Context, fps: u32, format: PreviewFormat) {
+        self.frames.format = format;
         self.frames.ctx = Some(ctx.clone());
         self.frames.fps = fps;
     }
@@ -385,6 +425,11 @@ impl StreamRecorder {
         }
     }
 
+    pub fn throttle_preview(&self, enabled: bool) {
+        // Leave some scheduling tolerance around the 15 Hz target.
+        self.frames.throttle.store(if enabled { 62 } else { 0 }, Ordering::Relaxed);
+    }
+
     pub fn get_health(&self) -> StreamHealth {
         self.health_metrics.lock().map(|h| *h).unwrap_or_default()
     }
@@ -401,7 +446,8 @@ impl StreamRecorder {
         }
     }
 
-    pub fn configure_preview(&mut self, ctx: &egui::Context, fps: u32) {
+    pub fn configure_preview(&mut self, ctx: &egui::Context, fps: u32, format: PreviewFormat) {
+        self.frames.format = format;
         self.frames.ctx = Some(ctx.clone());
         self.frames.fps = fps;
     }
@@ -443,7 +489,7 @@ impl StreamRecorder {
         ));
 
         let filter = recording_filter(
-            self.source.resolution.as_deref(), fps, self.enable_preview.then(|| self.frames.limit()),
+            self.source.resolution.as_deref(), fps, self.enable_preview.then(|| (self.frames.format, self.frames.limit())),
         );
         cmd.args(["-filter_complex", &filter, "-map", "[rec]"]);
 
@@ -526,7 +572,8 @@ impl StreamRecorder {
             cmd.args([
                 "-map", "[prev]",
                 "-f", "rawvideo",
-                "-pix_fmt", "rgba",
+                "-pix_fmt", self.frames.format.pixel_format(),
+                "-threads:v", "1",
                 "-flush_packets", "1",
                 "pipe:1",
             ]);
@@ -820,28 +867,28 @@ mod tests {
 
     #[test]
     fn slow_renderer_only_receives_latest_complete_frame() {
-        let frames = PreviewFrames::default();
-        let mut bytes = vec![1; PREVIEW_FRAME_SIZE];
-        bytes.extend(vec![2; PREVIEW_FRAME_SIZE]);
+        let frames = PreviewFrames { format: PreviewFormat::Nv12, ..Default::default() };
+        let mut bytes = vec![1; PreviewFormat::Nv12.frame_size()];
+        bytes.extend(vec![2; PreviewFormat::Nv12.frame_size()]);
         bytes.extend([3; 100]);
         frames.drain(std::io::Cursor::new(bytes)).join().unwrap();
         let mut scratch = Vec::new();
         assert!(frames.take(&mut scratch));
-        assert_eq!(scratch.len(), PREVIEW_FRAME_SIZE);
+        assert_eq!(scratch.len(), PreviewFormat::Nv12.frame_size());
         assert!(scratch.iter().all(|b| *b == 2));
         assert!(!frames.take(&mut scratch));
     }
 
     #[test]
     fn preview_preserves_recorded_frames_and_caps_before_scaling() {
-        assert!(preview_filter(60).starts_with("fps="));
+        assert!(PreviewFormat::Nv12.filter(60).starts_with("fps="));
         assert_eq!(recording_filter(None, 60, None), "[0:v]fps=60[rec]");
         // Compare actual output timestamps and checksums, without opening capture devices.
         if Command::new("ffmpeg").arg("-version").output().is_err() {
             assert!(std::env::var_os("CI").is_none(), "CI requires FFmpeg");
             return;
         }
-        let run = |input: u32, limit: Option<u32>| {
+        let run = |input: u32, limit: Option<u32>, format: PreviewFormat| {
             let mut cmd = Command::new("ffmpeg");
             cmd.args([
                 "-v",
@@ -851,7 +898,7 @@ mod tests {
                 "-i",
                 &format!("testsrc2=size=320x240:rate={input}:duration=1"),
                 "-filter_complex",
-                &recording_filter(Some("320x180"), input, limit),
+                &recording_filter(Some("320x180"), input, limit.map(|fps| (format, fps))),
                 "-map",
                 "[rec]",
                 "-f",
@@ -860,7 +907,7 @@ mod tests {
             ]);
             if limit.is_some() {
                 cmd.args([
-                    "-map", "[prev]", "-pix_fmt", "rgba", "-f", "framemd5", "pipe:2",
+                    "-map", "[prev]", "-pix_fmt", format.pixel_format(), "-f", "framemd5", "pipe:2",
                 ]);
             }
             let output = cmd.output().unwrap();
@@ -876,7 +923,7 @@ mod tests {
             assert_eq!(count, limit.map_or(0, |fps| fps.min(input)) as usize);
             output.stdout
         };
-        let baseline = run(60, None);
+        let baseline = run(60, None, PreviewFormat::Nv12);
         assert_eq!(
             String::from_utf8_lossy(&baseline)
                 .lines()
@@ -884,9 +931,10 @@ mod tests {
                 .count(),
             60
         );
-        assert_eq!(run(60, Some(60)), baseline);
-        assert_eq!(run(60, Some(30)), baseline);
-        assert_eq!(run(30, Some(60)), run(30, None));
+        assert_eq!(run(60, Some(60), PreviewFormat::Nv12), baseline);
+        assert_eq!(run(60, Some(30), PreviewFormat::Nv12), baseline);
+        assert_eq!(run(60, Some(60), PreviewFormat::Rgba), baseline);
+        assert_eq!(run(30, Some(60), PreviewFormat::Nv12), run(30, None, PreviewFormat::Nv12));
     }
 
     #[test]

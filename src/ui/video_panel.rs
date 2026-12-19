@@ -119,6 +119,9 @@ impl MultiRecordingApp {
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new(match self.preview_rates[stream_idx].fps {
+                        Some(rate) if rate > 0.0 && self.preview_load.throttled => {
+                            format!("input    preview {rate:.0} fps (limited)")
+                        }
                         Some(rate) if rate > 0.0 => format!("input    preview {rate:.0} fps"),
                         _ => "input".to_owned(),
                     })
@@ -406,17 +409,7 @@ impl MultiRecordingApp {
                         let draw_rect =
                             egui::Rect::from_center_size(rect.center(), Vec2::new(draw_w, draw_h));
 
-                        if let Some(tex) = &self.preview_texture_1 {
-                            ui.painter().image(
-                                tex.id(),
-                                draw_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                Color32::WHITE,
-                            );
-                        } else {
+                        if !self.previews.paint(0, ui.painter(), draw_rect) {
                             ui.painter().text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
@@ -506,17 +499,7 @@ impl MultiRecordingApp {
                         let draw_rect =
                             egui::Rect::from_center_size(rect.center(), Vec2::new(draw_w, draw_h));
 
-                        if let Some(tex) = &self.preview_texture_2 {
-                            ui.painter().image(
-                                tex.id(),
-                                draw_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                Color32::WHITE,
-                            );
-                        } else {
+                        if !self.previews.paint(1, ui.painter(), draw_rect) {
                             ui.painter().text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,

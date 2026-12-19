@@ -32,6 +32,9 @@ struct Cli {
 enum Commands {
     /// Launch the native graphical interface (Flat Design)
     Gui {
+        /// Use the OpenGL renderer with RGBA previews for older graphics drivers.
+        #[arg(long)]
+        compatibility: bool,
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
     },
@@ -78,16 +81,26 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Commands::Gui {
+        compatibility: false,
         config: PathBuf::from("config.toml"),
     });
 
     // Only emit tracing logs to stdout when not in full-screen TUI mode
     if !matches!(command, Commands::Tui { .. } | Commands::Run { .. }) {
-        tracing_subscriber::fmt::init();
+        use tracing_subscriber::{filter::Targets, prelude::*};
+
+        // wgpu logs submission waits at INFO on nearly every frame.
+        let filter = Targets::new()
+            .with_default(tracing::Level::INFO)
+            .with_target("wgpu_core::device::resource", tracing::Level::WARN);
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer())
+            .with(filter)
+            .init();
     }
 
     match command {
-        Commands::Gui { config: config_path } => {
+        Commands::Gui { config: config_path, compatibility } => {
             let icon_bytes = include_bytes!("../MultiRecorder.png");
             set_macos_dock_icon(icon_bytes);
 
@@ -102,19 +115,33 @@ fn main() -> Result<()> {
                 viewport = viewport.with_icon(icon);
             }
 
-            let native_options = eframe::NativeOptions {
-                viewport,
-                ..Default::default()
+            let launch = |renderer| {
+                let config_path = config_path.clone();
+                eframe::run_native(
+                    "MultiRecording Pro",
+                    eframe::NativeOptions {
+                        viewport: viewport.clone(),
+                        renderer,
+                        ..Default::default()
+                    },
+                    Box::new(move |cc| {
+                        set_macos_dock_icon(include_bytes!("../MultiRecorder.png"));
+                        Ok(Box::new(ui::MultiRecordingApp::new(cc, config_path)))
+                    }),
+                )
             };
 
-            eframe::run_native(
-                "MultiRecording Pro",
-                native_options,
-                Box::new(|cc| {
-                    set_macos_dock_icon(include_bytes!("../MultiRecorder.png"));
-                    Ok(Box::new(ui::MultiRecordingApp::new(cc, config_path)))
-                }),
-            )
+            if compatibility {
+                launch(eframe::Renderer::Glow)
+            } else {
+                match launch(eframe::Renderer::Wgpu) {
+                    Err(eframe::Error::Wgpu(error)) => {
+                        tracing::warn!("GPU initialization failed ({error}), retrying with OpenGL");
+                        launch(eframe::Renderer::Glow)
+                    }
+                    result => result,
+                }
+            }
             .map_err(|e| anyhow::anyhow!("UI error: {}", e))?;
         }
 

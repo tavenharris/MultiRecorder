@@ -26,7 +26,7 @@ Content creators recording multi-source gameplay and camera feeds often encounte
 |                                                                                   |
 |  [ egui / eframe Render Thread (60 Hz) ]                                         |
 |    |                                                                              |
-|    +---> Updates preview textures from Arc<Mutex<Option<Vec<u8>>>>                |
+|    +---> Uploads the newest frame to reusable Y and UV textures                  |
 |    +---> Polls audio level meters from AtomicU32 / Mutex                          |
 |                                                                                   |
 |  [ AudioTrackMonitor (Tracks 1..5) ]                                              |
@@ -39,23 +39,29 @@ Content creators recording multi-source gameplay and camera feeds often encounte
 |    +---> Subprocess:                                                             |
 |    |       macOS:   ffmpeg -f avfoundation -i <dev>:none -vf scale ... pipe:1     |
 |    |       Windows: ffmpeg -f gdigrab -i desktop / -f dshow -i video="<name>"     |
-|    +---> Stdout Thread: Reads RGBA 320x180 raw video frames -> Mutex              |
+|    +---> Stdout Thread: Reads NV12 960x540 raw video frames -> Mutex              |
 |    +---> Stderr Thread: Probes hardware resolution & framerate -> Mutex           |
 |                                                                                   |
 |  [ StreamRecorder (Active Engine) ]                                               |
 |    +---> Subprocess: ffmpeg (HAL inputs) ... -filter_complex ...                  |
 |    |       Output 0: <temp_dir>/multirecording_buffer/<stream>_%Y%m%d_%H%M%S.mp4  |
-|    |       Output 1: pipe:1 (RGBA 320x180 live preview)                           |
+|    |       Output 1: pipe:1 (NV12 960x540 live preview)                           |
 |    +---> Stdout Thread: Drains preview frames for UI texture upload               |
 |    +---> Stderr Thread: Drains logs to <temp_dir>/multirecording_logs/<stream>.log|
 +-----------------------------------------------------------------------------------+
 ```
 
+### GPU preview
+
+The default wgpu renderer consumes limited-range BT.601 NV12. Each 960×540 frame contains 518,400 luma bytes followed by 259,200 interleaved chroma bytes. Each source owns an R8 texture and a half-resolution RG8 texture. The fragment shader in `src/ui/preview.wgsl` samples both planes directly during the egui render pass. OpenGL compatibility mode uses RGBA.
+
+FFmpeg still scales and writes preview frames through stdout. The reader swaps complete frames into the latest-frame slot and wakes egui. When encoding falls behind, the reader keeps draining the pipe while skipping some preview uploads. Disabling recording previews omits the split and preview output entirely.
+
 ### Stdio Pipe Stall Prevention
 A common issue when spawning media subprocesses in Unix is buffer deadlock: if an FFmpeg process outputs data to `stderr` or `stdout` and the parent process does not continuously drain the pipe, the OS buffer fills up (typically 64KB) and the child process blocks indefinitely.
 
 MultiRecording guarantees deadlock-free streaming by spawning dedicated background threads immediately upon process creation:
-1. **`stdout` reader thread**: Continuously drains preview rawvideo frames into a shared `Arc<Mutex<Option<Vec<u8>>>>`.
+1. **`stdout` reader thread**: Continuously drains preview rawvideo frames into a single shared slot with reusable buffers.
 2. **`stderr` reader thread**: Continuously drains log lines into a ring buffer of strings and to `/tmp/multirecording_logs/<source>.log`, simultaneously checking regex patterns for dynamic stream resolution probing (`\d{3,5}x\d{3,5}`).
 
 ---

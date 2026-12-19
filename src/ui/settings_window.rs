@@ -1,5 +1,5 @@
 use super::MultiRecordingApp;
-use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke};
+use eframe::egui::{self, Color32, Margin, RichText};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -10,28 +10,44 @@ impl MultiRecordingApp {
             return;
         }
 
-        let mut is_open = self.show_settings;
-        let window_frame = egui::Frame::window(&ctx.style())
-            .fill(Color32::from_rgb(22, 22, 27))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 48, 58)))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::same(14.0));
+        const TITLE: &str = "Preferences & Recording Settings";
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("recording_settings"),
+            egui::ViewportBuilder::default()
+                .with_title(TITLE)
+                .with_inner_size([880.0, 640.0])
+                .with_min_inner_size([580.0, 350.0])
+                .with_resizable(true),
+            |ctx, class| {
+                let frame = egui::Frame::none()
+                    .fill(Color32::from_rgb(22, 22, 27))
+                    .inner_margin(Margin::same(14.0));
 
-        egui::Window::new(
-            RichText::new("⚙ Preferences & Recording Settings")
-                .strong()
-                .color(Color32::from_rgb(244, 244, 245)),
-        )
-        .open(&mut is_open)
-        .resizable(true)
-        .collapsible(false)
-        .default_width(700.0)
-        .default_height(480.0)
-        .min_width(580.0)
-        .min_height(350.0)
-        .frame(window_frame)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
+                if class == egui::ViewportClass::Embedded {
+                    let mut open = true;
+                    egui::Window::new(TITLE)
+                        .open(&mut open)
+                        .default_size([700.0, 480.0])
+                        .collapsible(false)
+                        .frame(frame)
+                        .show(ctx, |ui| self.settings_contents(ui));
+                    self.show_settings = open;
+                } else if ctx.input(|input| input.viewport().close_requested()) {
+                    self.show_settings = false;
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                } else {
+                    egui::CentralPanel::default()
+                        .frame(frame)
+                        .show(ctx, |ui| self.settings_contents(ui));
+                }
+            },
+        );
+    }
+
+    fn settings_contents(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 // --- Row 1: Output Format & Output Folder ---
                 ui.horizontal(|ui| {
                     ui.label(
@@ -657,8 +673,5 @@ impl MultiRecordingApp {
                     });
                 }
             });
-        });
-
-        self.show_settings = is_open;
     }
 }

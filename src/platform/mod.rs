@@ -1,6 +1,46 @@
 use crate::devices::Device;
 use std::path::{Path, PathBuf};
 
+// FFmpeg 9.1 accepts -thread_queue_size only on outputs. Use default input buffering.
+fn bridge_input_args(url: String, sample_rate: u32) -> [String; 8] {
+    [
+        "-f".into(),
+        "f32le".into(),
+        "-sample_rate".into(),
+        sample_rate.to_string(),
+        "-ch_layout".into(),
+        "stereo".into(),
+        "-i".into(),
+        url,
+    ]
+}
+
+#[test]
+fn ffmpeg_accepts_bridge_input() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Feed synthetic stereo PCM through stdin without opening capture devices.
+    let mut child = match Command::new("ffmpeg")
+        .args(["-v", "error"])
+        .args(bridge_input_args("pipe:0".into(), 48000))
+        .args(["-f", "f32le", "pipe:1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => return,
+        Err(e) => panic!("Could not run FFmpeg: {e}"),
+    };
+    let samples = [0u8; 2048];
+    child.stdin.take().unwrap().write_all(&samples).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout.len(), samples.len());
+}
+
 #[allow(dead_code)]
 pub trait CapturePlatform: Send + Sync {
     /// Enumerate video input devices and audio input/output devices

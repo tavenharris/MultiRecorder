@@ -136,7 +136,7 @@ impl MultiRecordingApp {
                 .map(|d| d.name.to_lowercase().contains("screen") || d.id.eq_ignore_ascii_case("desktop"))
                 .unwrap_or(false);
             let mut ps1 = PreviewStream::new(dev1, is_screen);
-            ps1.configure_preview(&self.preview_ctx, self.config.preview_fps);
+            ps1.configure_preview(&self.preview_ctx, self.config.preview_fps, self.previews.format());
             if let Err(error) = ps1.start() {
                 self.status_message = Some((error.to_string(), Instant::now(), true));
             }
@@ -158,7 +158,7 @@ impl MultiRecordingApp {
                 .map(|d| d.name.to_lowercase().contains("screen") || d.id.eq_ignore_ascii_case("desktop"))
                 .unwrap_or(false);
             let mut ps2 = PreviewStream::new(dev2, is_screen);
-            ps2.configure_preview(&self.preview_ctx, self.config.preview_fps);
+            ps2.configure_preview(&self.preview_ctx, self.config.preview_fps, self.previews.format());
             if let Err(error) = ps2.start() {
                 self.status_message = Some((error.to_string(), Instant::now(), true));
             }
@@ -183,8 +183,8 @@ impl MultiRecordingApp {
             self.audio_levels[i] = (0.0, 0.0);
         }
         self.preview_rates = Default::default();
-        self.preview_texture_1 = None;
-        self.preview_texture_2 = None;
+        self.previews.reset();
+        self.preview_load = Default::default();
     }
 
     pub(crate) fn sync_device_selections(&mut self) {
@@ -407,7 +407,7 @@ impl MultiRecordingApp {
                 self.config.audio_bitrate.clone(),
                 self.config.enable_recording_preview,
             );
-            recorder.configure_preview(&self.preview_ctx, self.config.preview_fps);
+            recorder.configure_preview(&self.preview_ctx, self.config.preview_fps, self.previews.format());
             if let Err(e) = recorder.start(&self.config.buffer_dir) {
                 self.status_message = Some((
                     format!("Failed to start stream [{}]: {}", src.name, e),
@@ -467,8 +467,8 @@ impl MultiRecordingApp {
         self.managers.clear();
 
         self.preview_rates = Default::default();
-        self.preview_texture_1 = None;
-        self.preview_texture_2 = None;
+        self.previews.reset();
+        self.preview_load = Default::default();
         self.is_recording = false;
         self.recording_mode = None;
         self.recording_started_at = None;
@@ -499,8 +499,8 @@ impl MultiRecordingApp {
         self.submit_export(elapsed);
         self.managers.clear();
         self.preview_rates = Default::default();
-        self.preview_texture_1 = None;
-        self.preview_texture_2 = None;
+        self.previews.reset();
+        self.preview_load = Default::default();
         self.is_recording = false;
         self.recording_mode = None;
         self.recording_started_at = None;

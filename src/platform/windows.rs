@@ -419,18 +419,7 @@ impl WindowsPlatform {
 
             if is_wasapi {
                 if let Some((port, sr)) = start_wasapi_loopback_bridge(clean_name) {
-                    args.extend([
-                        "-thread_queue_size".to_string(),
-                        "1024".to_string(),
-                        "-f".to_string(),
-                        "f32le".to_string(),
-                        "-sample_rate".to_string(),
-                        sr.to_string(),
-                        "-ch_layout".to_string(),
-                        "stereo".to_string(),
-                        "-i".to_string(),
-                        format!("tcp://127.0.0.1:{}", port),
-                    ]);
+                    args.extend(super::bridge_input_args(format!("tcp://127.0.0.1:{}", port), sr));
                 } else {
                     args.extend([
                         "-f".to_string(),
@@ -493,18 +482,7 @@ impl WindowsPlatform {
                     // 2. Audio Output endpoint (e.g. Speakers (Razer BlackShark V2 X USB), ED270R M):
                     // Capture natively via our in-process WASAPI Loopback -> TCP PCM bridge!
                     if let Some((port, sr)) = start_wasapi_loopback_bridge(clean_name) {
-                        args.extend([
-                            "-thread_queue_size".to_string(),
-                            "1024".to_string(),
-                            "-f".to_string(),
-                            "f32le".to_string(),
-                            "-sample_rate".to_string(),
-                            sr.to_string(),
-                            "-ch_layout".to_string(),
-                            "stereo".to_string(),
-                            "-i".to_string(),
-                            format!("tcp://127.0.0.1:{}", port),
-                        ]);
+                        args.extend(super::bridge_input_args(format!("tcp://127.0.0.1:{}", port), sr));
                     } else {
                         args.extend([
                             "-f".to_string(),

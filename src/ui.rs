@@ -3,6 +3,7 @@
 mod audio_panel;
 mod buffer_worker;
 mod engine_control;
+mod preview;
 mod settings_window;
 mod theme;
 mod top_bar;
@@ -68,8 +69,8 @@ pub struct MultiRecordingApp {
     // Live Video Previews
     pub(crate) preview_stream_1: Option<PreviewStream>,
     pub(crate) preview_stream_2: Option<PreviewStream>,
-    pub(crate) preview_texture_1: Option<egui::TextureHandle>,
-    pub(crate) preview_texture_2: Option<egui::TextureHandle>,
+    previews: preview::Previews,
+    preview_load: preview::LoadGuard,
     preview_ctx: egui::Context,
     preview_scratch: Vec<u8>,
     preview_rates: [PreviewRate; 2],
@@ -132,8 +133,8 @@ impl MultiRecordingApp {
             pending_export: None,
             preview_stream_1: None,
             preview_stream_2: None,
-            preview_texture_1: None,
-            preview_texture_2: None,
+            previews: preview::Previews::new(cc),
+            preview_load: Default::default(),
             preview_ctx: cc.egui_ctx.clone(),
             preview_scratch: Vec::new(),
             preview_rates: Default::default(),
@@ -182,12 +183,15 @@ impl MultiRecordingApp {
             }
         }
 
-        for (index, (preview, texture)) in [
-            (&self.preview_stream_1, &mut self.preview_texture_1),
-            (&self.preview_stream_2, &mut self.preview_texture_2),
-        ]
-        .into_iter()
-        .enumerate()
+        if self.is_recording {
+            let lag = self.recorders.iter().any(|r| r.get_health().is_lagging);
+            self.preview_load.update(lag, Instant::now());
+            for recorder in &self.recorders {
+                recorder.throttle_preview(self.preview_load.throttled);
+            }
+        }
+        for (index, preview) in [&self.preview_stream_1, &self.preview_stream_2]
+            .into_iter().enumerate()
         {
             let fresh = if self.is_recording {
                 self.recorders
@@ -200,23 +204,7 @@ impl MultiRecordingApp {
             };
             self.preview_rates[index].update(fresh);
             if fresh {
-                // Capture devices supply opaque video. Avoid per-pixel alpha multiplication.
-                let image = egui::ColorImage::from_rgba_premultiplied(
-                    [
-                        crate::recorder::PREVIEW_WIDTH,
-                        crate::recorder::PREVIEW_HEIGHT,
-                    ],
-                    &self.preview_scratch,
-                );
-                if let Some(tex) = texture {
-                    tex.set(image, egui::TextureOptions::LINEAR);
-                } else {
-                    *texture = Some(ctx.load_texture(
-                        format!("preview_{index}"),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
+                self.previews.upload(index, ctx, &self.preview_scratch);
             }
         }
 

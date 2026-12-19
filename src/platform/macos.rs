@@ -553,18 +553,7 @@ impl MacOSPlatform {
         let append_track_input = |args: &mut Vec<String>, track: &AudioTrackConfig| {
             if is_sck_audio_track(track) {
                 if let Some((port, sr)) = start_sck_audio_bridge(&track.device_id, 48000) {
-                    args.extend([
-                        "-thread_queue_size".to_string(),
-                        "1024".to_string(),
-                        "-f".to_string(),
-                        "f32le".to_string(),
-                        "-sample_rate".to_string(),
-                        sr.to_string(),
-                        "-ch_layout".to_string(),
-                        "stereo".to_string(),
-                        "-i".to_string(),
-                        format!("tcp://127.0.0.1:{}", port),
-                    ]);
+                    args.extend(super::bridge_input_args(format!("tcp://127.0.0.1:{}", port), sr));
                 } else {
                     args.extend([
                         "-f".to_string(),
