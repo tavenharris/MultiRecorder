@@ -11,6 +11,8 @@ pub struct Config {
     pub segment_duration_secs: u64,
     /// Directory where saved flashback recordings are exported
     pub output_dir: PathBuf,
+    #[serde(default = "default_group_exports")]
+    pub group_exports: bool,
     /// Directory where the temporary rolling ring-buffer segments are stored
     #[serde(default = "default_buffer_dir", skip_serializing_if = "is_default_buffer_dir")]
     pub buffer_dir: PathBuf,
@@ -39,6 +41,10 @@ pub struct Config {
     pub enable_recording_preview: bool,
     #[serde(default = "default_preview_fps")]
     pub preview_fps: u32,
+}
+
+fn default_group_exports() -> bool {
+    true
 }
 
 fn default_buffer_dir() -> PathBuf {
@@ -170,6 +176,7 @@ impl Default for Config {
             buffer_duration_secs: 300, // 5 minutes default
             segment_duration_secs: 2,  // 2-second segments
             output_dir,
+            group_exports: default_group_exports(),
             buffer_dir,
             sources: vec![
                 SourceConfig {
@@ -202,6 +209,27 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Reserve one directory per save, even when two exports start in the same second.
+    pub(crate) fn export_dir(&self, prefix: &str, timestamp: &str) -> Result<PathBuf> {
+        if !self.group_exports {
+            return Ok(self.output_dir.clone());
+        }
+        fs::create_dir_all(&self.output_dir)?;
+        let name = format!("{prefix}_{timestamp}");
+        let mut dir = self.output_dir.join(&name);
+        let mut suffix = 2;
+        loop {
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    dir = self.output_dir.join(format!("{name}_{suffix}"));
+                    suffix += 1;
+                }
+                Err(e) => return Err(e).with_context(|| format!("Cannot create {}", dir.display())),
+            }
+        }
+    }
+
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents = fs::read_to_string(path.as_ref())
             .with_context(|| format!("Failed to read config file at {:?}", path.as_ref()))?;
@@ -663,6 +691,7 @@ mod tests {
     #[test]
     fn test_config_roundtrip() {
         let mut cfg = Config::default();
+        cfg.group_exports = false;
         cfg.output_format = "mkv".to_string();
         cfg.audio_bitrate = "256k".to_string();
         cfg.sync_audio_to_secondary = false;
@@ -673,6 +702,7 @@ mod tests {
 
         let toml_str = toml::to_string_pretty(&cfg).unwrap();
         let loaded: Config = toml::from_str(&toml_str).unwrap();
+        assert!(!loaded.group_exports);
         assert_eq!(loaded.output_format, "mkv");
         assert_eq!(loaded.audio_bitrate, "256k");
         assert!(!loaded.sync_audio_to_secondary);

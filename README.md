@@ -176,6 +176,7 @@ cargo run --release -- gui
 - **Continuous Forward Recording**: Click **`● Record [R]`** (or tap `R`) to record going forward continuously. When finished, click **`■ Stop Recording [R]`** to instantly save and finalize the entire session to your output folder.
 - **Rolling Flashback Buffer**: Click **`▶ Start Flashback`** to begin rolling ring-buffer capture.
 - **Multi-Interval Quick Save Buttons**: While Flashback is active, click any interval button (e.g. **`⚡ 30s [1]`**, **`⚡ 1m [2]`**, **`⚡ 5m [3]`**, **`⚡ 20m [4]`**) or press keyboard shortcuts `1`..`9` (or `Space` / `F`) to instantly extract that duration.
+- **Save folders** keep each recording or flashback’s videos and WAV tracks together under the output folder, for example `Recording_20261219_143000/`. Uncheck **Create a separate folder for each recording or flashback** in Settings to save files directly in the output folder.
 - **Live video previews** run at 960×540 with letterboxing. Under **Settings → Performance**, choose a preview limit of **60 fps** (default) or **30 fps** before starting capture. The preview counter measures how often the UI uploads a new frame. The source and display can limit visible motion.
 - **GPU preview** uses wgpu with reusable textures and a color conversion shader. If wgpu initialization fails, the app retries with OpenGL. To force the previous renderer, run `cargo run --release -- gui --compatibility`.
 - **Recording protection** temporarily limits preview uploads to about 15 fps when either encoder stays below 0.98× speed for two seconds. The normal preview rate returns after five seconds of recovery. The input badge shows “limited” during this period.
@@ -423,6 +424,7 @@ audio_bitrate = "320k"
 
 # Directory where finalized clips are saved
 output_dir = "/Users/tavenharris/Movies/Recordings"
+group_exports = true
 
 # High-speed temporary buffer cache on SSD
 buffer_dir = "/tmp/multirecording_buffer"

@@ -124,11 +124,12 @@ fn export(
     let tc = config
         .embed_timecode
         .then(|| Remuxer::extract_start_timecode_from_segments(first));
+    let output_dir = config.export_dir(prefix, &timestamp)?;
     let mut files = Vec::new();
     let mut failures = Vec::new();
     for (idx, paths) in &inputs {
         let manager = &managers[*idx];
-        let path = config.output_dir.join(format!(
+        let path = output_dir.join(format!(
             "{prefix}_{timestamp}_{}.{ext}",
             manager.source_name()
         ));
@@ -144,7 +145,7 @@ fn export(
     if *primary == 0 {
         files.extend(Remuxer::export_separate_audio_tracks(
             &path,
-            &config.output_dir,
+            &output_dir,
             prefix,
             &timestamp,
             &config.audio_tracks,
@@ -194,6 +195,10 @@ mod tests {
                 "lavfi",
                 "-i",
                 "testsrc2=size=160x90:rate=30:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
                 "-c:v",
                 "mpeg4",
             ])
@@ -206,16 +211,46 @@ mod tests {
         assert!(status.unwrap().success());
         let config = Config {
             output_dir: dir.join("clips"),
-            audio_tracks: vec![],
+            audio_tracks: crate::config::default_audio_tracks()[..1].to_vec(),
             ..Config::default()
         };
-        let managers = vec![RingBufferManager::new("game", &dir, 1)];
+        fs::copy(&segment, dir.join("cam_20261218_130000.mp4")).unwrap();
+        let managers = vec![
+            RingBufferManager::new("game", &dir, 1),
+            RingBufferManager::new("cam", &dir, 1),
+        ];
+        let mut flat = config.clone();
+        flat.group_exports = false;
+        let saved = export(&managers, &flat, Duration::from_secs(1), true).unwrap();
+        assert_eq!(saved.path.parent(), Some(flat.output_dir.as_path()));
+        assert_eq!(fs::read_dir(&flat.output_dir).unwrap().count(), 3);
         for window in [Some(Duration::from_secs(60)), None] {
             let worker = BufferWorker::start(managers.clone(), window);
             let rx = worker.submit(config.clone(), Duration::from_secs(1));
             drop(worker);
             let export = rx.recv().unwrap().unwrap();
             assert!(export.path.is_file());
+            let prefix = if window.is_some() {
+                "Flashback"
+            } else {
+                "Recording"
+            };
+            let folder = config
+                .output_dir
+                .join(format!("{prefix}_{}", export.timestamp));
+            assert_eq!(export.path.parent(), Some(folder.as_path()));
+            let other = config.export_dir(prefix, &export.timestamp).unwrap();
+            assert_ne!(other, folder);
+            assert!(folder
+                .join(format!("{prefix}_{}_cam.mp4", export.timestamp))
+                .is_file());
+            assert!(fs::read_dir(&folder).unwrap().any(|file| {
+                file.unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "wav")
+            }));
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
             assert_eq!(segment.is_file(), window.is_some());
         }
         fs::remove_dir_all(dir).unwrap();

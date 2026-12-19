@@ -638,6 +638,7 @@ impl TuiApp {
             None
         };
 
+        let mut destination = None;
         for (idx, mgr) in self.managers.iter().enumerate() {
             let segments: Vec<PathBuf> = match mgr.list_segments() {
                 Ok(segs) => segs.into_iter().map(|s| s.path).collect(),
@@ -647,7 +648,20 @@ impl TuiApp {
                 continue;
             }
 
-            let out_file = self.config.output_dir.join(format!(
+            let output_dir = match destination.get_or_insert_with(|| {
+                self.config.export_dir("Recording", &timestamp)
+            }) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    self.is_recording = false;
+                    self.recording_mode = None;
+                    self.recording_started_at = None;
+                    self.sync_audio_monitors();
+                    self.status_message = Some((format!("Export failed: {e}"), Instant::now(), true));
+                    return;
+                }
+            };
+            let out_file = output_dir.join(format!(
                 "Recording_{}_{}.{}",
                 timestamp,
                 mgr.source_name(),
@@ -663,7 +677,7 @@ impl TuiApp {
                 if idx == 0 {
                     if let Ok(wav_files) = Remuxer::export_separate_audio_tracks(
                         &out_file,
-                        &self.config.output_dir,
+                        output_dir,
                         "Recording",
                         &timestamp,
                         &self.config.audio_tracks,
@@ -760,6 +774,7 @@ impl TuiApp {
             None
         };
 
+        let mut destination = None;
         for (idx, mgr) in self.managers.iter().enumerate() {
             let segments = match mgr.get_segments_for_duration(target_duration) {
                 Ok(s) => s,
@@ -791,7 +806,16 @@ impl TuiApp {
             } else {
                 &self.config.output_format
             };
-            let out_file = self.config.output_dir.join(format!(
+            let output_dir = match destination.get_or_insert_with(|| {
+                self.config.export_dir("Flashback", &timestamp)
+            }) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    self.status_message = Some((format!("Export failed: {e}"), Instant::now(), true));
+                    return;
+                }
+            };
+            let out_file = output_dir.join(format!(
                 "Flashback_{}_{}.{}",
                 timestamp,
                 mgr.source_name(),
@@ -814,7 +838,7 @@ impl TuiApp {
             if idx == 0 {
                 if let Ok(wav_files) = Remuxer::export_separate_audio_tracks(
                     &out_file,
-                    &self.config.output_dir,
+                    output_dir,
                     "Flashback",
                     &timestamp,
                     &self.config.audio_tracks,

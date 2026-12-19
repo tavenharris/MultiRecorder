@@ -68,6 +68,7 @@ impl RecordingEngine {
             None
         };
 
+        let mut destination = None;
         for (idx, mgr) in self.managers.iter().enumerate() {
             let segments = mgr.get_segments_for_duration(target_duration)?;
             if segments.is_empty() {
@@ -83,7 +84,11 @@ impl RecordingEngine {
             } else {
                 &self.config.output_format
             };
-            let stream_output = self.config.output_dir.join(format!(
+            if destination.is_none() {
+                destination = Some(self.config.export_dir("Flashback", &timestamp)?);
+            }
+            let output_dir = destination.as_ref().unwrap();
+            let stream_output = output_dir.join(format!(
                 "Flashback_{}_{}.{}",
                 timestamp,
                 mgr.source_name(),
@@ -95,7 +100,7 @@ impl RecordingEngine {
             if idx == 0 {
                 if let Ok(wav_files) = Remuxer::export_separate_audio_tracks(
                     &stream_output,
-                    &self.config.output_dir,
+                    output_dir,
                     "Flashback",
                     &timestamp,
                     &self.config.audio_tracks,
@@ -106,13 +111,14 @@ impl RecordingEngine {
             }
         }
 
+        let Some(destination) = destination else { return Ok(()) };
         let elapsed = start_time.elapsed();
         println!(
             "\r{}",
             format!(
                 "✔ Flashback complete in {:.2}s! Synced files saved to {:?}",
                 elapsed.as_secs_f32(),
-                self.config.output_dir
+                destination
             )
             .green()
             .bold()

@@ -114,6 +114,17 @@ impl MultiRecordingApp {
                     }
                 });
 
+                if ui
+                    .checkbox(
+                        &mut self.config.group_exports,
+                        "Create a separate folder for each recording or flashback",
+                    )
+                    .on_hover_text("Keep all videos and audio tracks together in a timestamped folder.")
+                    .changed()
+                {
+                    let _ = self.config.save_to_file(&self.config_path);
+                }
+
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(8.0);
